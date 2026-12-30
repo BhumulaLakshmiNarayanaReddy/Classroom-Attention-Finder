@@ -1,15 +1,6 @@
---no-deps
 Flask==3.1.0
 gunicorn==23.0.0
 mediapipe==0.10.21
 numpy==1.26.4
-opencv-python-headless==4.11.0.86
-absl-py>=2.1.0
-attrs>=24.3.0
-flatbuffers>=24.3.25
+opencv-contrib-python==4.11.0.86
 protobuf>=4.25.3,<5
-Werkzeug>=3.1.0,<4
-Jinja2>=3.1.0,<4
-itsdangerous>=2.2.0,<3
-click>=8.1.0,<9
-blinker>=1.9.0,<2
