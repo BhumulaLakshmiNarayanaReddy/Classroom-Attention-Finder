@@ -330,26 +330,27 @@
         const startBtn = document.getElementById('start-btn');
         const attentionDisplay = document.getElementById('attention-percentage');
         const loadingOverlay = document.getElementById('loading-overlay');
+        const statusTip = document.querySelector('.status-tip');
 
         let isAnalyzing = false;
-        let analysisInterval = null;
+        let stream = null;
+        let analysisTimer = null;
+        let requestInProgress = false;
 
         async function setupWebcam() {
-            try {
-                const stream = await navigator.mediaDevices.getUserMedia({
-                    video: { width: 1280, height: 720 },
-                    audio: false
-                });
-                video.srcObject = stream;
-                return new Promise((resolve) => {
-                    video.onloadedmetadata = () => {
-                        resolve(video);
-                    };
-                });
-            } catch (err) {
-                console.error("Error accessing webcam:", err);
-                alert("Could not access webcam. Please check permissions.");
+            if (!navigator.mediaDevices?.getUserMedia) {
+                throw new Error('Camera access requires HTTPS or localhost.');
             }
+            stream = await navigator.mediaDevices.getUserMedia({
+                video: { width: { ideal: 640 }, height: { ideal: 360 } },
+                audio: false
+            });
+            video.srcObject = stream;
+            await new Promise((resolve, reject) => {
+                video.onloadedmetadata = resolve;
+                video.onerror = () => reject(new Error('Could not load webcam stream.'));
+            });
+            await video.play();
         }
 
         function drawResults(students) {
@@ -357,60 +358,103 @@
             canvas.height = video.videoHeight;
             ctx.clearRect(0, 0, canvas.width, canvas.height);
             let payingCount = 0;
+
             students.forEach(student => {
                 const { bbox, status } = student;
                 const color = status === 'paying_attention' ? '#10b981' : '#ef4444';
                 if (status === 'paying_attention') payingCount++;
+                const x = bbox.x * canvas.width;
+                const y = bbox.y * canvas.height;
+                const w = bbox.width * canvas.width;
+                const h = bbox.height * canvas.height;
+
                 ctx.strokeStyle = color;
-                ctx.lineWidth = 4;
-                ctx.strokeRect(bbox.x * canvas.width, bbox.y * canvas.height, bbox.width * canvas.width, bbox.height * canvas.height);
+                ctx.lineWidth = 3;
+                ctx.strokeRect(x, y, w, h);
+                const label = status === 'paying_attention' ? 'PAYING' : 'NOT ATTENTIVE';
+                ctx.font = 'bold 15px Outfit, sans-serif';
+                const labelY = Math.max(0, y - 24);
                 ctx.fillStyle = color;
-                const label = status === 'paying_attention' ? 'PAYING' : 'NOT ATTENTION';
-                ctx.font = 'bold 16px Outfit';
-                ctx.fillRect(bbox.x * canvas.width, bbox.y * canvas.height - 25, ctx.measureText(label).width + 20, 25);
-                ctx.fillStyle = 'white';
-                ctx.fillText(label, bbox.x * canvas.width + 10, bbox.y * canvas.height - 7);
+                ctx.fillRect(x, labelY, ctx.measureText(label).width + 16, 24);
+                ctx.fillStyle = '#ffffff';
+                ctx.fillText(label, x + 8, labelY + 17);
             });
-            const percentage = students.length > 0 ? Math.round((payingCount / students.length) * 100) : 0;
-            attentionDisplay.innerText = `${percentage}%`;
-            if (percentage > 70) attentionDisplay.style.color = '#10b981';
-            else if (percentage > 40) attentionDisplay.style.color = '#f59e0b';
-            else attentionDisplay.style.color = '#ef4444';
+
+            const percent = students.length ? Math.round(payingCount / students.length * 100) : 0;
+            attentionDisplay.innerText = percent + '%';
+            attentionDisplay.style.color = percent > 70 ? '#10b981' : percent > 40 ? '#f59e0b' : '#ef4444';
         }
 
         async function analyzeFrame() {
-            const tempCanvas = document.createElement('canvas');
-            tempCanvas.width = video.videoWidth;
-            tempCanvas.height = video.videoHeight;
-            tempCanvas.getContext('2d').drawImage(video, 0, 0);
-            const base64Image = tempCanvas.toDataURL('image/jpeg', 0.6);
+            if (!isAnalyzing || requestInProgress || video.readyState < 2) return;
+            requestInProgress = true;
             try {
+                const frame = document.createElement('canvas');
+                const scale = Math.min(1, 640 / video.videoWidth);
+                frame.width = Math.round(video.videoWidth * scale);
+                frame.height = Math.round(video.videoHeight * scale);
+                frame.getContext('2d').drawImage(video, 0, 0, frame.width, frame.height);
+
                 const response = await fetch('/analyze_attention', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ image: base64Image })
+                    body: JSON.stringify({ image: frame.toDataURL('image/jpeg', 0.55) })
                 });
-                const data = await response.json();
-                if (data.students) drawResults(data.students);
-            } catch (err) { console.error("API error:", err); }
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || 'Analysis failed (' + response.status + ').');
+
+                if (isAnalyzing) {
+                    drawResults(data.students || []);
+                    statusTip.textContent = data.students?.length
+                        ? 'Analyzing ' + data.students.length + ' detected face(s).'
+                        : 'No faces detected. Adjust camera position and lighting.';
+                }
+            } catch (error) {
+                console.error('Analysis error:', error);
+                statusTip.textContent = error.message;
+            } finally {
+                requestInProgress = false;
+            }
+        }
+
+        function stopAnalysis() {
+            isAnalyzing = false;
+            if (analysisTimer) clearInterval(analysisTimer);
+            analysisTimer = null;
+            if (stream) stream.getTracks().forEach(track => track.stop());
+            stream = null;
+            video.srcObject = null;
+            startBtn.innerHTML = '<span class="icon">📸</span> Check Class Attention';
+            startBtn.className = 'primary-btn';
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            attentionDisplay.innerText = '0%';
+            statusTip.textContent = 'Camera stopped.';
+            loadingOverlay.classList.add('hidden');
         }
 
         startBtn.addEventListener('click', async () => {
-            if (!isAnalyzing) {
-                loadingOverlay.classList.remove('hidden');
+            if (isAnalyzing) {
+                stopAnalysis();
+                return;
+            }
+            startBtn.disabled = true;
+            loadingOverlay.classList.remove('hidden');
+            statusTip.textContent = 'Requesting camera permission...';
+            try {
                 await setupWebcam();
-                loadingOverlay.classList.add('hidden');
                 isAnalyzing = true;
                 startBtn.innerHTML = '<span class="icon">🛑</span> Stop Analysis';
                 startBtn.className = 'secondary-btn';
-                analysisInterval = setInterval(analyzeFrame, 1000);
-            } else {
-                isAnalyzing = false;
-                clearInterval(analysisInterval);
-                startBtn.innerHTML = '<span class="icon">📸</span> Check Class Attention';
-                startBtn.className = 'primary-btn';
-                ctx.clearRect(0, 0, canvas.width, canvas.height);
-                attentionDisplay.innerText = '0%';
+                statusTip.textContent = 'Camera connected. Starting analysis...';
+                loadingOverlay.classList.add('hidden');
+                await analyzeFrame();
+                analysisTimer = setInterval(analyzeFrame, 2500);
+            } catch (error) {
+                console.error('Webcam setup failed:', error);
+                alert(error.message || 'Could not access webcam. Check browser permissions.');
+                stopAnalysis();
+            } finally {
+                startBtn.disabled = false;
             }
         });
     </script>
