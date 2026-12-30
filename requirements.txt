@@ -1,5 +1,10 @@
 --no-deps
 Flask==3.1.0
+Werkzeug>=3.1.0,<4
+Jinja2>=3.1.0,<4
+itsdangerous>=2.2.0,<3
+click>=8.1.0,<9
+blinker>=1.9.0,<2
 mediapipe==0.10.21
 numpy==1.26.4
 absl-py
