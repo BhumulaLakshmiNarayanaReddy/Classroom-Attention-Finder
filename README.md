@@ -1,77 +1,42 @@
 # AI Classroom Attention Analyzer
 
-A real-time AI-based system that analyzes student attention using computer vision. It detects whether students are paying attention by tracking eye state and head direction using MediaPipe Face Landmarks.
+A computer-vision project that estimates classroom attention from eye openness and head direction using MediaPipe Face Landmarker.
 
 ## Features
-- 🎥 Real-time webcam-based analysis
-- 👁️ Eye openness detection (EAR - Eye Aspect Ratio)
-- 🧭 Head direction tracking
-- 📊 Live attention percentage display
-- 🟢 / 🔴 Visual bounding boxes for attention status
-- 🌐 Simple web interface using HTML, CSS, JS
+- Webcam-based face analysis
+- Eye openness detection using Eye Aspect Ratio (EAR)
+- Approximate head-direction detection
+- Attention percentage and face bounding boxes
+- Browser frontend built with HTML, CSS, and JavaScript
 
 ## Tech Stack
-- Backend: Python, Flask
-- Computer Vision: OpenCV, MediaPipe
-- Frontend: HTML, CSS, JavaScript
-- Others: NumPy
+- Python, Flask
+- MediaPipe, OpenCV, NumPy
+- HTML, CSS, JavaScript
 
-## Project Structure
-```
-├── app.py                  
-├── download_model.py       
-├── face_landmarker.task   
-├── index.html              
-├── uploads/                
-```
+## Deploy on Vercel
 
-# Setup Instructions
+1. Push this repository to GitHub.
+2. In Vercel, choose **Add New → Project** and import this repository.
+3. Keep the project root directory set to the repository root.
+4. If prompted, select the Python/Flask framework preset.
+5. Deploy. The Python version and function duration are configured in this repository.
 
-## 1️⃣ Clone the Repository
+The Face Landmarker model is downloaded into the function's writable `/tmp` directory the first time an analysis request reaches a new serverless instance. Vercel can recycle instances, so a later cold start may download it again.
+
+### Vercel limitations
+- Webcam access requires HTTPS and browser permission. Vercel provides HTTPS.
+- The browser sends a reduced image frame approximately every 2.5 seconds; this is periodic frame analysis, not continuous video streaming.
+- The first request on a new serverless instance can be slower while the model downloads and MediaPipe initializes.
+- Vercel enforces function execution, memory, bundle-size, and request-body limits. If MediaPipe cannot initialize within the resources available to your Vercel plan, analysis can return a 503 error.
+- The attention result is an estimate based on eye openness and face direction, not a definitive measure of student attention.
+
+## Run locally
+
 ```bash
-git clone https://github.com/your-username/your-repo-name.git
-cd your-repo-name
-```
-
-## 2️⃣ Install Dependencies
-```bash
-pip install opencv-python mediapipe numpy flask flask-cors
-```
-
-## 3️⃣ Download Model
-```bash
+python -m pip install -r requirements.txt
 python download_model.py
-```
-
-## 4️⃣ Run the Application
-```bash
 python app.py
 ```
 
-## How It Works  
-1. Webcam captures video frames  
-2. Frames are sent to backend via API (/analyze_attention)  
-3. MediaPipe detects face landmarks  
-4. System checks:
-  - Eye openness (EAR)
-  - Head orientation  
-5. Outputs:
-  - paying_attention ✅
-  - not_paying_attention ❌  
-## Attention Logic  
-A student is considered paying attention if:
-- Eyes are open, AND  
-- Face is forward-facing  
-## Frontend Preview  
-the UI displays:
-- live webcam feed  
-- bounding boxes around faces  
-- atttention percentage  
-- Color indicators (Green = attentive, Red = not attentive)
-    
-## ⚠️ Notes  
-sure webcam permissions are enabled; model file must be present before running; works best with proper lighting conditions.
-## Future Improvements
-- Multi-class behavior detection (sleeping, distracted, etc.)  - Dashboard analytics
-- Cloud deployment
-- Student-wise tracking
+For local development, run the Flask app on localhost and open http://127.0.0.1:5000.
