@@ -1,131 +1,141 @@
+import base64
+import binascii
+import os
+import tempfile
+import threading
+import urllib.request
+
 import cv2
 import mediapipe as mp
 import numpy as np
-import os
-import base64
-from flask import Flask, request, jsonify, send_from_directory
-from flask_cors import CORS
+from flask import Flask, jsonify, request, send_from_directory
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-# ==========================================
-# Configuration & Constants
-# ==========================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "face_landmarker.task")
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+MODEL_PATH = os.path.join(tempfile.gettempdir(), "face_landmarker.task")
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+
 LEFT_EYE_INDICES = [33, 160, 158, 133, 153, 144]
 RIGHT_EYE_INDICES = [362, 385, 387, 263, 373, 380]
-EAR_THRESHOLD = 0.22 
+EAR_THRESHOLD = 0.22
 
-app = Flask(__name__, static_folder=BASE_DIR)
-CORS(app) # Enable CORS for frontend communication
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
 
-# Serve Frontend
-@app.route('/')
-def index():
-    print(f"Target file: {os.path.join(BASE_DIR, 'index.html')}")
-    return send_from_directory(BASE_DIR, 'index.html')
+_detector = None
+_detector_lock = threading.Lock()
+_detection_lock = threading.Lock()
 
-@app.route('/<path:path>')
-def serve_static(path):
-    return send_from_directory(BASE_DIR, path)
 
-# Initialize MediaPipe Tasks Face Landmarker
-base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
-options = vision.FaceLandmarkerOptions(
-    base_options=base_options,
-    num_faces=10)
-detector = vision.FaceLandmarker.create_from_options(options)
+def get_detector():
+    """Download the model to writable temporary storage and initialize once per instance."""
+    global _detector
+    if _detector is not None:
+        return _detector
 
-# ==========================================
-# Detection Logic
-# ==========================================
+    with _detector_lock:
+        if _detector is not None:
+            return _detector
 
-def calculate_EAR(eye_landmarks):
-    p2_p6 = np.linalg.norm(eye_landmarks[1] - eye_landmarks[5])
-    p3_p5 = np.linalg.norm(eye_landmarks[2] - eye_landmarks[4])
-    p1_p4 = np.linalg.norm(eye_landmarks[0] - eye_landmarks[3])
-    ear = (p2_p6 + p3_p5) / (2.0 * p1_p4)
-    return ear
+        if not os.path.exists(MODEL_PATH) or os.path.getsize(MODEL_PATH) < 100_000:
+            req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "Classroom-Attention-Finder"})
+            with urllib.request.urlopen(req, timeout=30) as response:
+                model_bytes = response.read()
+            if len(model_bytes) < 100_000:
+                raise RuntimeError("MediaPipe model download was incomplete.")
 
-def detect_eye_state(landmarks, frame_w, frame_h):
-    left_eye_pts = np.array([[landmarks[i].x * frame_w, landmarks[i].y * frame_h] for i in LEFT_EYE_INDICES])
-    right_eye_pts = np.array([[landmarks[i].x * frame_w, landmarks[i].y * frame_h] for i in RIGHT_EYE_INDICES])
-    left_ear = calculate_EAR(left_eye_pts)
-    right_ear = calculate_EAR(right_eye_pts)
-    avg_ear = (left_ear + right_ear) / 2.0
-    return avg_ear >= EAR_THRESHOLD
+            temp_path = MODEL_PATH + ".download"
+            with open(temp_path, "wb") as model_file:
+                model_file.write(model_bytes)
+            os.replace(temp_path, MODEL_PATH)
+
+        base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+        options = vision.FaceLandmarkerOptions(base_options=base_options, num_faces=10)
+        _detector = vision.FaceLandmarker.create_from_options(options)
+
+    return _detector
+
+
+def calculate_ear(points):
+    vertical_1 = np.linalg.norm(points[1] - points[5])
+    vertical_2 = np.linalg.norm(points[2] - points[4])
+    horizontal = np.linalg.norm(points[0] - points[3])
+    return (vertical_1 + vertical_2) / (2.0 * horizontal) if horizontal else 0.0
+
+
+def detect_eye_state(landmarks, width, height):
+    left = np.array([[landmarks[i].x * width, landmarks[i].y * height] for i in LEFT_EYE_INDICES])
+    right = np.array([[landmarks[i].x * width, landmarks[i].y * height] for i in RIGHT_EYE_INDICES])
+    return (calculate_ear(left) + calculate_ear(right)) / 2.0 >= EAR_THRESHOLD
+
 
 def detect_head_direction(landmarks):
-    nose = landmarks[1]
-    left_edge = landmarks[234]
-    right_edge = landmarks[454]
-    top_edge = landmarks[10]
-    bottom_edge = landmarks[152]
-    
-    face_width = right_edge.x - left_edge.x
-    h_ratio = (nose.x - left_edge.x) / face_width if face_width != 0 else 0.5
-    face_height = bottom_edge.y - top_edge.y
-    v_ratio = (nose.y - top_edge.y) / face_height if face_height != 0 else 0.5
-    
-    is_forward = True
-    if h_ratio < 0.35 or h_ratio > 0.65 or v_ratio > 0.65:
-        is_forward = False
-    return is_forward
+    nose, left, right, top, bottom = landmarks[1], landmarks[234], landmarks[454], landmarks[10], landmarks[152]
+    face_width = right.x - left.x
+    face_height = bottom.y - top.y
+    horizontal = (nose.x - left.x) / face_width if face_width else 0.5
+    vertical = (nose.y - top.y) / face_height if face_height else 0.5
+    return 0.35 <= horizontal <= 0.65 and vertical <= 0.65
 
-# ==========================================
-# API Endpoints
-# ==========================================
 
-@app.route('/analyze_attention', methods=['POST'])
-def analyze():
-    data = request.json
-    if not data or 'image' not in data:
-        return jsonify({"error": "No image data provided"}), 400
+@app.get("/")
+def index():
+    return send_from_directory(BASE_DIR, "index.html")
 
-    # Decode base64 image
-    img_data = base64.b64decode(data['image'].split(',')[1])
-    nparr = np.frombuffer(img_data, np.uint8)
-    frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
-    # Convert to MediaPipe image
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-    
-    # Detect
-    detection_result = detector.detect(mp_image)
-    
+@app.get("/health")
+def health():
+    return jsonify({"status": "ok", "service": "Classroom Attention Analyzer"})
+
+
+@app.post("/analyze_attention")
+def analyze_attention():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("image"), str):
+        return jsonify({"error": "Send a JSON body containing an image field."}), 400
+
+    image_value = payload["image"].split(",", 1)[-1]
+    try:
+        image_bytes = base64.b64decode(image_value, validate=True)
+    except (binascii.Error, ValueError):
+        return jsonify({"error": "The image must be valid base64 data."}), 400
+
+    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+        return jsonify({"error": "Image is empty or exceeds the 3 MB limit."}), 413
+
+    frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return jsonify({"error": "Could not decode the supplied image."}), 400
+
+    height, width = frame.shape[:2]
+    scale = min(1.0, 960 / max(width, height))
+    if scale < 1.0:
+        frame = cv2.resize(frame, (int(width * scale), int(height * scale)), interpolation=cv2.INTER_AREA)
+
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    try:
+        face_detector = get_detector()
+        with _detection_lock:
+            result = face_detector.detect(mp_image)
+    except Exception:
+        app.logger.exception("MediaPipe initialization or inference failed")
+        return jsonify({"error": "Face analysis could not initialize or process this frame."}), 503
+
+    frame_height, frame_width = frame.shape[:2]
     students = []
-    frame_h, frame_w, _ = frame.shape
-
-    if detection_result.face_landmarks:
-        for face_landmarks in detection_result.face_landmarks:
-            eyes_open = detect_eye_state(face_landmarks, frame_w, frame_h)
-            face_forward = detect_head_direction(face_landmarks)
-            
-            # Logic: Paying Attention if eyes open AND face forward
-            is_paying_attention = eyes_open and face_forward
-            
-            # Calculate a simple bounding box for the frontend to draw
-            x_coords = [lm.x for lm in face_landmarks]
-            y_coords = [lm.y for lm in face_landmarks]
-            bbox = {
-                "x": min(x_coords),
-                "y": min(y_coords),
-                "width": max(x_coords) - min(x_coords),
-                "height": max(y_coords) - min(y_coords)
-            }
-            
-            students.append({
-                "status": "paying_attention" if is_paying_attention else "not_paying_attention",
-                "bbox": bbox
-            })
-
+    for face in result.face_landmarks:
+        attentive = detect_eye_state(face, frame_width, frame_height) and detect_head_direction(face)
+        xs = [point.x for point in face]
+        ys = [point.y for point in face]
+        students.append({
+            "status": "paying_attention" if attentive else "not_paying_attention",
+            "bbox": {"x": min(xs), "y": min(ys), "width": max(xs) - min(xs), "height": max(ys) - min(ys)}
+        })
     return jsonify({"students": students})
 
-if __name__ == '__main__':
-    if not os.path.exists(MODEL_PATH):
-        print("Model file missing. Run download_model.py first.")
-    else:
-        print("Server running on http://127.0.0.1:5000")
-        app.run(host='0.0.0.0', port=5000)
+
+@app.errorhandler(413)
+def too_large(_error):
+    return jsonify({"error": "Request is too large. Use a smaller webcam frame."}), 413
